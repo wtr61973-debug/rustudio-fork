@@ -1,0 +1,171 @@
+name: Performance Web
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'Build under test (Phase 1 supports official_web only)'
+        type: choice
+        default: official_web
+        options: [official_web, upstream_build, fork_build]
+      fixture:
+        description: 'Fixture scenario (private needs secret PERF_PRIVATE_PLACE_B64)'
+        type: choice
+        default: baseplate
+        options:
+          - baseplate
+          - small
+          - parts_1000
+          - parts_5000
+          - parts_10000
+          - parts_20000
+          - parts
+          - meshes_repeated
+          - meshes_unique
+          - texture_heavy
+          - script_heavy
+          - physics_heavy
+          - private
+      part_count:
+        description: 'Override part count (empty = scenario default)'
+        type: string
+        default: ''
+      memory_limit:
+        description: 'Browser cgroup v2 memory limit in MB (0 = unrestricted)'
+        type: choice
+        default: '0'
+        options: ['0', '8192', '6144', '4096']
+      repetitions:
+        description: 'Fresh browser repetitions'
+        type: string
+        default: '1'
+      simulation_duration:
+        description: 'Seconds of active Play simulation'
+        type: string
+        default: '30'
+      enable_play:
+        description: 'Enter Play mode (F5) after loading'
+        type: boolean
+        default: true
+      enable_profiling:
+        description: 'Pass ?perf=1 and keep browser-side instrumentation'
+        type: boolean
+        default: false
+      compare_upstream:
+        description: 'Compare upstream vs fork (Phase 2; recorded only for now)'
+        type: boolean
+        default: false
+      capture_screenshots:
+        description: 'Capture phase screenshots'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  web-benchmark:
+    name: Web benchmark (${{ inputs.target }} / ${{ inputs.fixture }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUNBUFFERED: '1'
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: tools/perf/requirements.txt
+
+      - name: Install browser test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check -r tools/perf/requirements.txt
+          python -m playwright install --with-deps chromium
+
+      - name: Check target support (Phase 1)
+        if: inputs.target != 'official_web'
+        run: |
+          echo "::error::Target '${{ inputs.target }}' is not implemented in Phase 1. Supported: official_web."
+          exit 1
+
+      - name: Prepare fixture
+        env:
+          FIXTURE: ${{ inputs.fixture }}
+          PART_COUNT: ${{ inputs.part_count }}
+          PERF_PRIVATE_PLACE_B64: ${{ secrets.PERF_PRIVATE_PLACE_B64 }}
+        run: |
+          set -euo pipefail
+          mkdir -p fixtures
+          if [ "$FIXTURE" = "private" ]; then
+            if [ -z "${PERF_PRIVATE_PLACE_B64:-}" ]; then
+              echo "::error::fixture=private needs the repository secret PERF_PRIVATE_PLACE_B64 (base64 of your place file)."
+              exit 1
+            fi
+            umask 077
+            printf '%s' "$PERF_PRIVATE_PLACE_B64" | base64 --decode > fixtures/private.rbxlx
+            echo "private fixture bytes: $(wc -c < fixtures/private.rbxlx)"
+            exit 0
+          fi
+          ARGS=(--scenario "$FIXTURE" --out-dir fixtures --meta-out fixtures/meta.json)
+          if [ -n "$PART_COUNT" ]; then ARGS+=(--parts "$PART_COUNT"); fi
+          python tools/perf/generate_fixtures.py "${ARGS[@]}"
+
+      - name: Run web benchmark
+        id: bench
+        env:
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          set -uo pipefail
+          FIXTURE="${{ inputs.fixture }}"
+          PLACE="fixtures/${FIXTURE}.rbxlx"
+          EXTRA=()
+          if [ -f fixtures/meta.json ]; then EXTRA+=(--fixture-meta fixtures/meta.json); fi
+          if [ -n "${{ inputs.part_count }}" ]; then EXTRA+=(--part-count "${{ inputs.part_count }}"); fi
+          if [ "${{ inputs.enable_play }}" = "true" ]; then EXTRA+=(--enable-play); else EXTRA+=(--no-enable-play); fi
+          if [ "${{ inputs.enable_profiling }}" = "true" ]; then EXTRA+=(--enable-profiling); fi
+          if [ "${{ inputs.compare_upstream }}" = "true" ]; then EXTRA+=(--compare-upstream); fi
+          if [ "${{ inputs.capture_screenshots }}" = "true" ]; then EXTRA+=(--capture-screenshots); else EXTRA+=(--no-capture-screenshots); fi
+          set +e
+          python tools/perf/run_web_bench.py \
+            --target "${{ inputs.target }}" \
+            --url https://web.rustudio.org \
+            --place "$PLACE" \
+            --out-dir reports \
+            --fixture-scenario "$FIXTURE" \
+            --memory-limit-mb "${{ inputs.memory_limit }}" \
+            --repetitions "${{ inputs.repetitions }}" \
+            --simulation-duration "${{ inputs.simulation_duration }}" \
+            "${EXTRA[@]}"
+          code=$?
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Publish job summary
+        if: always()
+        run: |
+          if [ -f reports/performance.md ]; then
+            cat reports/performance.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "No report produced. Check the 'Prepare fixture' and 'Run web benchmark' logs." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload diagnostic artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-web-${{ inputs.target }}-${{ inputs.fixture }}-${{ github.run_id }}
+          path: reports/
+          if-no-files-found: warn
+          retention-days: ${{ vars.PERF_ARTIFACT_RETENTION_DAYS || 14 }}
+
+      - name: Fail job when the benchmark did not pass
+        if: always() && steps.bench.outputs.exit_code != '0'
+        run: |
+          echo "::error::Benchmark finished with exit code ${{ steps.bench.outputs.exit_code }}. See the performance report in the job summary and artifacts."
+          exit 1
