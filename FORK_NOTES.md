@@ -8,7 +8,8 @@ update it after each phase.
 - Fork under test: `wtr61973-debug/rustudio-fork` (fork of `rustudio-org/rustudio`).
 - Objective: reproduce/measure memory, freeze and startup problems on large
   places + Play mode. No engine optimization until the problem is measured.
-- Phase 1: hosted web testing (`official_web`) only.
+- Phase 1: hosted web testing (`official_web`). Phase 2a: build the fork in CI
+  (`fork_build`) to measure before/after engine changes.
 
 ## Harness files
 
@@ -17,9 +18,11 @@ update it after each phase.
   enable_play, enable_profiling, compare_upstream, capture_screenshots).
   `ubuntu-latest`, Python 3.12, Playwright Chromium (software rendering),
   uploads `reports/` (retention from repo variable `PERF_ARTIFACT_RETENTION_DAYS`,
-  default 14).
+  default 14). For `fork_build` it also builds wasm (`trunk build --release`,
+  wasi-sdk 34), builds Studio packs, serves `dist/` on 127.0.0.1:8088 and runs
+  the same harness against that URL.
 - `tools/perf/generate_fixtures.py` — deterministic `.rbxlx` fixtures
-  (baseplate, small, parts_1000/5000/10000/20000, parts, meshes_repeated,
+  (baseplate, small, parts_10000/5000/1000/20000, parts, meshes_repeated,
   meshes_unique, texture_heavy, script_heavy, physics_heavy). Seed 42.
   Extras via CLI: `--parts --scripts --meshes --textures --anchored-ratio`.
 - `tools/perf/resource_monitor.py` — independent monitor process (500 ms):
@@ -28,7 +31,11 @@ update it after each phase.
   peak/events/swap. Writes JSONL with flush per sample + summary JSON.
 - `tools/perf/run_web_bench.py` — Playwright driver + phases + reports
   (`summary.json`, `metrics.csv`, `phases.json`, `errors.log`,
-  `screenshots/`, `performance.md`).
+  `screenshots/`, `performance.md`). Targets: `official_web`, `fork_build`.
+  `upstream_build` is rejected for now.
+- `tools/perf/studio_packs.py` — runs `scripts/build-web-bundle.py` skipping
+  zip entries whose name ends in `\` or `/` (Roblox zips store directories as
+  `\dir\`; upstream wrote them as files and failed with FileExistsError).
 - `tools/perf/requirements.txt` — `playwright==1.66.1`, `psutil==7.2.2`.
 
 ## Confirmed facts (from source + local hosted validation, 0.11.4)
@@ -98,7 +105,9 @@ physics init, blocking operations, Luau scheduler starvation, OS paging.
 - Stop Play confirmation is visual only (see above).
 - Private fixtures: expected as secret `PERF_PRIVATE_PLACE_B64` (base64 of the
   place). Never commit a private place; never log its contents.
-- `compare_upstream` is recorded in config only in Phase 1.
+- `compare_upstream` is recorded in config only; `upstream_build` is pending.
+- `fork_build` CI runs a cold wasm build (~20 min first time); later runs reuse
+  the `Swatinem/rust-cache` and `actions/cache` Studio packs/wasi-sdk.
 
 ## Completed
 
@@ -115,6 +124,14 @@ physics init, blocking operations, Luau scheduler starvation, OS paging.
   parts_20000 #12, script_heavy #13, meshes_repeated #14, parts_1000 #15,
   parts_5000 #16, meshes_unique #17.
   https://github.com/wtr61973-debug/rustudio-fork/actions/workflows/performance-web.yml
+- Phase 2a `fork_build` target (commits `5656c12`, `c8b4208`, `7f9129e` on the
+  branch; workflow registered on `main` at `c3f6862`). Run #19
+  `fork_build/baseplate` (commit `7f9129e`, 15 s Play, 1 rep): PASS.
+  Peak PSS 1216.8 MB, after Stop 1204.7 MB, wasm peak 451.0 MB,
+  init 1.18 s, load 1.01 s, Play start 3.04 s (engine 608 ms),
+  CPU 302 %, max frame gap 1.41 s, 5 console errors. Matches hosted baseline
+  (1265 MB / 463 MB / 673 ms) within noise, so this is the before/after base.
+  Run: https://github.com/wtr61973-debug/rustudio-fork/actions/runs/51098693420
 
 ### CI baseline matrix (median of 1 run; PSS = smaps_rollup Pss, MB = 1e6 bytes)
 
@@ -146,30 +163,40 @@ Findings:
   `post_load_idle` (3-4 s) and `stop_play` (4-7 s) are harness waits, not app
   freezes. Largest single rAF gap is 1.3-2.7 s around load/Play.
 - `disk_read_bytes` 2.6-5 MB, writes ~0.4 MB; no paging signal.
+- Play counter breakdown: baseplate 608 ms = runtimes made 123, server
+  DataModel copied 0, block ending at `core scripts installed` 464, client
+  replicated 1, physics 9, globals 7. parts_20000 2235 ms = runtimes made 113,
+  server DataModel copied 25, block ending at `core scripts installed` 1874,
+  client replicated 1, physics 135, globals 54, queries 22, scripts 7.
+  So the hot block for big places is between `server DataModel copied` and
+  `core scripts installed` (server default scripts + client replication +
+  `init_client_core_scripts`), not the edit→server DataModel copy.
 
 ### Where to look next to lower memory (hypotheses for Phase 2/3)
 
-1. The ~463 MB wasm baseline at idle (before any place is loaded) is the
+1. The ~451-463 MB wasm baseline at idle (before any place is loaded) is the
    biggest single block. Likely fixed startup loads: embedded CoreScripts
    sources/runtime, reflection database (932 classes), default fonts/Studio
    SVG textures, egui/wgpu buffers, wasm allocator retention.
-2. After-Stop retention (<50 MB released): server/client DataModel copies and
-   Luau runtimes may not be freed; native path needs `--bench` to confirm.
-3. `parts_20000` shows engine Play start 2235 ms vs 673 ms baseplate: cloning
-   the DataModel for Play and building physics are the hot spots
-   (`play_init` phase, 4.3-8.3 s wall including F5 wait).
+2. After-Stop retention (<50 MB released): wasm linear memory never shrinks;
+   server/client DataModels and Luau runtimes are dropped in `stop_play_now`.
+   Reuse of the freed regions, or an explicit allocator trim on wasm, needs
+   checking.
+3. The Play block ending at `core scripts installed` scales with parts
+   (464 ms -> 1874 ms for 20k parts). Needs finer marks to split server
+   defaults, client replication and CoreScripts install.
 
 ## Next steps
 
-1. Phase 2: add `upstream_build` / `fork_build` targets (reuse `docs/WEB.md`,
-   `scripts/build-web-release.sh`, `scripts/serve-web.mjs`,
-   `scripts/build-web-bundle.py`; cache cargo, wasi-sdk, trunk, wasm artifacts).
-   Build official_web vs fork in CI, then measure before/after a change.
-2. Phase 3: add Cargo-feature instrumentation to break down the wasm baseline
-   by subsystem (scripts, reflection DB, fonts/textures, egui/wgpu, allocator
-   high-water) and the Play clone cost per instance type.
-3. Try one small engine change at a time, compare with the 10-scenario matrix
-   in CI (same harness), and only keep changes that do not hurt Play/load
-   times or correctness.
+1. Phase 3: add finer `load_trace` marks inside the Play block (server
+   default scripts, `initial_client_for_with_index`, `populate_starting_tree`,
+   `init_client_core_scripts`) and run `fork_build` on baseplate + parts_20000
+   to locate the scaling cost. Then try one small engine change, measure it
+   with the same matrix on `fork_build`, and keep it only if memory/CPU/Play
+   improve without breaking load or correctness.
+2. Decompose the wasm baseline (~451 MB at idle) with a Cargo-feature/allocator
+   experiment; target the largest fixed block.
+3. Implement `upstream_build` (build `rustudio-org/rustudio` the same way) so
+   `compare_upstream` can run both targets in one dispatch.
 4. Phase 4: native Windows benchmark workflow (`--play`, `--shots`, `--bench`,
    `--stats`, `--self-test`) to confirm on real GPU/OS memory.
