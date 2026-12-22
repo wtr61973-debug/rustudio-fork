@@ -7,8 +7,9 @@ and optional cgroup v2 memory limit. Writes the reports/ layout:
 
   summary.json  metrics.csv  phases.json  errors.log  screenshots/  performance.md
 
-PHASE 1 scope: target=official_web (https://web.rustudio.org). No Rustudio
-engine code is modified or compiled here.
+Targets: official_web (https://web.rustudio.org), or a locally built/served
+fork_build (http://127.0.0.1:8088, built by the workflow). upstream_build is
+not implemented yet.
 
 How the app is driven (verified against 0.11.4 sources, see FORK_NOTES.md):
   * readiness: window.__rswWasmReady, #loading_overlay removed,
@@ -330,8 +331,11 @@ def parse_args(argv=None):
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    if args.target != "official_web":
-        print(f"target {args.target!r} is not implemented in Phase 1; only official_web is supported.", file=sys.stderr)
+    if args.target == "upstream_build":
+        print("target 'upstream_build' is not implemented yet; use official_web or fork_build.", file=sys.stderr)
+        return 2
+    if args.target != "official_web" and "web.rustudio.org" in args.url:
+        print(f"target {args.target!r} needs the URL of the local build (e.g. --url http://127.0.0.1:8088).", file=sys.stderr)
         return 2
     if args.repetitions < 1:
         print("--repetitions must be >= 1", file=sys.stderr)
