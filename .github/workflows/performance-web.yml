@@ -134,11 +134,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: studio-packs
-          key: studio-packs-${{ hashFiles('scripts/build-web-bundle.py') }}
+          key: studio-packs-${{ hashFiles('scripts/build-web-bundle.py', 'tools/perf/studio_packs.py') }}
 
       - name: Build Studio asset packs
         if: inputs.target == 'fork_build' && steps.studio-packs.outputs.cache-hit != 'true'
-        run: python3 scripts/build-web-bundle.py --fetch
+        run: python3 tools/perf/studio_packs.py --fetch
 
       - name: Build fork web bundle
         if: inputs.target == 'fork_build'
