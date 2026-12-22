@@ -104,17 +104,72 @@ physics init, blocking operations, Luau scheduler starvation, OS paging.
 
 - Phase 1 harness (workflow + fixtures + monitor + driver + reports) on branch
   `perf/phase1-web-harness`.
-- Local validation: hosted web baseplate + parts_1000, memory limit failure
-  path, all fixture generators.
+- Workflow registered on `main` (only `.github/workflows/performance-web.yml`,
+  commit `ac8f60e`); workflow_dispatch needs the file on the default branch.
+- Concurrency group now includes `inputs.fixture` (commit `a3855b7` on branch,
+  `39dec3a` on main): different fixtures run in parallel.
+- Actions validation (branch `perf/phase1-web-harness`, commit `773036b`,
+  target `official_web`, 15 s Play, 1 repetition, Chromium 161 headless,
+  WebGL2 SwiftShader, Ubuntu 24.04 runner, 16 GB RAM): 10/10 scenarios pass.
+  Runs: baseplate #1, texture_heavy #3, physics_heavy #10, parts_10000 #11,
+  parts_20000 #12, script_heavy #13, meshes_repeated #14, parts_1000 #15,
+  parts_5000 #16, meshes_unique #17.
+  https://github.com/wtr61973-debug/rustudio-fork/actions/workflows/performance-web.yml
+
+### CI baseline matrix (median of 1 run; PSS = smaps_rollup Pss, MB = 1e6 bytes)
+
+| scenario | init s | load s | Play start s | engine Play ms | peak PSS MB | after Stop MB | wasm MB | CPU % avg | max frame gap ms |
+|---|---|---|---|---|---|---|---|---|---|
+| baseplate | 2.99 | 1.01 | 3.96 | 673 | 1265 | 1255 | 463 | 281 | 1535 |
+| parts_1000 | 1.72 | 1.07 | 4.47 | 612 | 1267 | 1246 | 478 | 285 | 1407 |
+| parts_5000 | 2.19 | 1.46 | 6.77 | 989 | 1335 | 1293 | 520 | 300 | 2512 |
+| parts_10000 | 1.95 | 1.54 | 7.70 | 1399 | 1347 | 1322 | 538 | 277 | 2298 |
+| parts_20000 | 1.62 | 1.95 | 6.32 | 2235 | 1436 | 1399 | 615 | 280 | 2729 |
+| meshes_repeated | 1.56 | 1.03 | 3.24 | 636 | 1267 | 1258 | 478 | 290 | 1257 |
+| meshes_unique | 1.48 | 1.04 | 4.33 | 659 | 1267 | 1253 | 476 | 294 | 1522 |
+| texture_heavy | 2.36 | 1.16 | 3.56 | 585 | 1267 | 1251 | 471 | 285 | 1419 |
+| script_heavy | 1.52 | 1.03 | 4.20 | 618 | 1250 | 1242 | 472 | 288 | 1507 |
+| physics_heavy | 1.72 | 1.20 | 5.99 | 768 | 1274 | 1258 | 481 | 298 | 1682 |
+
+Findings:
+- Fixed baseline dominates: even baseplate (21 instances) uses ~1.26 GB PSS
+  and ~463 MB wasm memory. 20k extra parts add only ~170 MB PSS / ~150 MB wasm.
+- Memory is not returned after Stop: peak vs after-Stop differ by <50 MB in
+  every scenario.
+- Load/Play time scales with instance count (engine Play 673 ms -> 2235 ms;
+  load 1.0 s -> 1.95 s); meshes/scripts/textures/physics fixtures barely move
+  the numbers because unauthenticated mesh/texture assets fail fast.
+- CPU is ~280-300 % (sum over browser processes, ~3 cores of the runner) in
+  every phase, including idle baseline: software rendering (SwiftShader) keeps
+  CPU busy; 15 s Play adds ~15 s wall time only.
+- place_load itself is 2-4 s wall; the phases `idle_baseline` (5 s),
+  `post_load_idle` (3-4 s) and `stop_play` (4-7 s) are harness waits, not app
+  freezes. Largest single rAF gap is 1.3-2.7 s around load/Play.
+- `disk_read_bytes` 2.6-5 MB, writes ~0.4 MB; no paging signal.
+
+### Where to look next to lower memory (hypotheses for Phase 2/3)
+
+1. The ~463 MB wasm baseline at idle (before any place is loaded) is the
+   biggest single block. Likely fixed startup loads: embedded CoreScripts
+   sources/runtime, reflection database (932 classes), default fonts/Studio
+   SVG textures, egui/wgpu buffers, wasm allocator retention.
+2. After-Stop retention (<50 MB released): server/client DataModel copies and
+   Luau runtimes may not be freed; native path needs `--bench` to confirm.
+3. `parts_20000` shows engine Play start 2235 ms vs 673 ms baseplate: cloning
+   the DataModel for Play and building physics are the hot spots
+   (`play_init` phase, 4.3-8.3 s wall including F5 wait).
 
 ## Next steps
 
-1. Run `Performance Web` on Actions: baseplate (default) and parts_1000; store
-   artifacts; check whether CI sees the same startup stall and memory profile.
-2. Phase 2: add `upstream_build` / `fork_build` targets (reuse `docs/WEB.md`,
+1. Phase 2: add `upstream_build` / `fork_build` targets (reuse `docs/WEB.md`,
    `scripts/build-web-release.sh`, `scripts/serve-web.mjs`,
    `scripts/build-web-bundle.py`; cache cargo, wasi-sdk, trunk, wasm artifacts).
-3. Phase 3: optional Cargo-feature instrumentation if external metrics cannot
-   isolate the cause (load_trace + stage timers already exist natively).
+   Build official_web vs fork in CI, then measure before/after a change.
+2. Phase 3: add Cargo-feature instrumentation to break down the wasm baseline
+   by subsystem (scripts, reflection DB, fonts/textures, egui/wgpu, allocator
+   high-water) and the Play clone cost per instance type.
+3. Try one small engine change at a time, compare with the 10-scenario matrix
+   in CI (same harness), and only keep changes that do not hurt Play/load
+   times or correctness.
 4. Phase 4: native Windows benchmark workflow (`--play`, `--shots`, `--bench`,
-   `--stats`, `--self-test`).
+   `--stats`, `--self-test`) to confirm on real GPU/OS memory.
