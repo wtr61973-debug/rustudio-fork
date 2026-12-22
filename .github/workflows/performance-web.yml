@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'Build under test (Phase 1 supports official_web only)'
+        description: 'Build under test (official_web or fork_build; upstream_build pending)'
         type: choice
         default: official_web
         options: [official_web, upstream_build, fork_build]
@@ -71,7 +71,7 @@ jobs:
   web-benchmark:
     name: Web benchmark (${{ inputs.target }} / ${{ inputs.fixture }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       PYTHONUNBUFFERED: '1'
     steps:
@@ -88,11 +88,73 @@ jobs:
           python -m pip install --disable-pip-version-check -r tools/perf/requirements.txt
           python -m playwright install --with-deps chromium
 
-      - name: Check target support (Phase 1)
-        if: inputs.target != 'official_web'
+      - name: Check target support
+        if: inputs.target == 'upstream_build'
         run: |
-          echo "::error::Target '${{ inputs.target }}' is not implemented in Phase 1. Supported: official_web."
+          echo "::error::Target 'upstream_build' is not implemented yet. Supported: official_web, fork_build."
           exit 1
+
+      - name: Set up Rust wasm toolchain
+        if: inputs.target == 'fork_build'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust build
+        if: inputs.target == 'fork_build'
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: perf-fork-web
+
+      - name: Cache wasi-sdk 34.0
+        if: inputs.target == 'fork_build'
+        id: wasi-sdk
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/wasi-sdk
+          key: wasi-sdk-34.0-x86_64-linux
+
+      - name: Install wasi-sdk 34.0
+        if: inputs.target == 'fork_build' && steps.wasi-sdk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.local
+          curl -fsSL https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-34/wasi-sdk-34.0-x86_64-linux.tar.gz \
+            | tar -xz -C ~/.local
+          mv ~/.local/wasi-sdk-34.0-x86_64-linux ~/.local/wasi-sdk
+
+      - name: Install brotli and trunk
+        if: inputs.target == 'fork_build'
+        run: |
+          sudo apt-get update && sudo apt-get install -y brotli
+          curl -fsSL https://github.com/trunk-rs/trunk/releases/download/v0.22.2/trunk-x86_64-unknown-linux-gnu.tar.gz | tar -xz -C /usr/local/bin
+
+      - name: Cache Studio asset packs
+        if: inputs.target == 'fork_build'
+        id: studio-packs
+        uses: actions/cache@v4
+        with:
+          path: studio-packs
+          key: studio-packs-${{ hashFiles('scripts/build-web-bundle.py') }}
+
+      - name: Build Studio asset packs
+        if: inputs.target == 'fork_build' && steps.studio-packs.outputs.cache-hit != 'true'
+        run: python3 scripts/build-web-bundle.py --fetch
+
+      - name: Build fork web bundle
+        if: inputs.target == 'fork_build'
+        run: WASI_SDK_PATH="$HOME/.local/wasi-sdk" scripts/build-web-release.sh
+
+      - name: Start local web server
+        if: inputs.target == 'fork_build'
+        run: |
+          set -euo pipefail
+          DIST_DIR=dist STUDIO_PACKS_DIR=studio-packs nohup node scripts/serve-web.mjs > serve-web.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8088/__health >/dev/null; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8088/__health
+          cat serve-web.log
 
       - name: Prepare fixture
         env:
@@ -120,8 +182,14 @@ jobs:
         id: bench
         env:
           GITHUB_SHA: ${{ github.sha }}
+          BENCH_TARGET: ${{ inputs.target }}
         run: |
           set -uo pipefail
+          if [ "$BENCH_TARGET" = "official_web" ]; then
+            BENCH_URL="https://web.rustudio.org"
+          else
+            BENCH_URL="http://127.0.0.1:8088"
+          fi
           FIXTURE="${{ inputs.fixture }}"
           PLACE="fixtures/${FIXTURE}.rbxlx"
           EXTRA=()
@@ -134,7 +202,7 @@ jobs:
           set +e
           python tools/perf/run_web_bench.py \
             --target "${{ inputs.target }}" \
-            --url https://web.rustudio.org \
+            --url "$BENCH_URL" \
             --place "$PLACE" \
             --out-dir reports \
             --fixture-scenario "$FIXTURE" \
